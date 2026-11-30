@@ -1,3 +1,6 @@
+import os
+import sys
+
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -18,18 +21,39 @@ from db import (
 from tools.tool_definitions import TOOLS
 from tools.dispatcher import dispatch_tool_call
 
+# W3 RAG modules
+W3_RAG_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "w3_rag"
+)
 
-app = FastAPI()
+if W3_RAG_PATH not in sys.path:
+    sys.path.insert(0, W3_RAG_PATH)
+
+from ask_service import AskService
+from retriever_client import (
+    RetrieverTimeoutError,
+    RetrieverUnavailableError,
+    RetrieverResponseError
+)
+
+from schemas import (
+    AskRequest,
+    AskResponse
+)
+
+
+app = FastAPI(
+    title="Task Management AI API",
+    version="1.0"
+)
 
 llm = LLMWrapper()
+ask_service = AskService()
 
-
-# Learning-purpose context limits
 MAX_CONTEXT_TOKENS = 500
 LAST_N_MESSAGES = 4
 
-
-# Initialize SQLite database
 init_db()
 
 
@@ -56,16 +80,11 @@ class SessionResponse(BaseModel):
 
 @app.get("/health")
 def health_check():
-    return {
-        "status": "ok"
-    }
+    return {"status": "ok"}
 
 
 @app.get("/tickets/{ticket_id}")
-def get_ticket(
-    ticket_id: int,
-    priority: str = "MEDIUM"
-):
+def get_ticket(ticket_id: int, priority: str = "MEDIUM"):
     return {
         "ticket_id": ticket_id,
         "priority": priority
@@ -82,13 +101,6 @@ def create_new_session():
 
 
 def estimate_tokens(text: str) -> int:
-    """
-    Learning-purpose token estimation.
-
-    Rough assumption:
-    1 token ≈ 4 characters.
-    """
-
     return max(1, len(text) // 4)
 
 
@@ -104,15 +116,12 @@ def format_messages(messages):
 
 
 def build_context(session_id: int):
-
     summary = get_session_summary(session_id)
 
     messages = get_messages(session_id)
 
-    # Keep only recent messages
     recent_messages = messages[-LAST_N_MESSAGES:]
 
-    # Older messages can be summarised
     old_messages = messages[:-LAST_N_MESSAGES]
 
     context_parts = []
@@ -132,11 +141,9 @@ def build_context(session_id: int):
 
     estimated_tokens = estimate_tokens(context)
 
-    # Context is within the limit
     if estimated_tokens <= MAX_CONTEXT_TOKENS:
         return context
 
-    # Context is too large
     if old_messages:
 
         old_conversation = format_messages(
@@ -165,76 +172,96 @@ def build_context(session_id: int):
 
         context = "\n\n".join(context_parts)
 
-    # Final safety limit
     if estimate_tokens(context) > MAX_CONTEXT_TOKENS:
 
-        context = context[-(MAX_CONTEXT_TOKENS * 4):]
+        context = context[
+            -(MAX_CONTEXT_TOKENS * 4):
+        ]
 
     return context
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post(
+    "/chat",
+    response_model=ChatResponse
+)
 def chat(
     request: ChatRequest,
     app_info: dict = Depends(get_app_info)
 ):
 
     if not request.message.strip():
+
         raise HTTPException(
             status_code=400,
             detail="Message cannot be empty"
         )
 
-    # Create a new session if no session_id is provided
     if request.session_id is None:
 
         session_id = create_session()
-
     else:
+
 
         session_id = request.session_id
 
+
         if not session_exists(session_id):
+
+
             raise HTTPException(
+
                 status_code=404,
+
                 detail="Session not found"
+
             )
 
-    # Save user's message
+
     save_message(
+
         session_id,
         "user",
+
         request.message
+
     )
 
-    # Build conversation context
-    context = build_context(session_id)
+
+    context = build_context(
+        session_id
+
+    )
 
     prompt = f"""
 You are an AI assistant for a Task Management AI API.
 
+
 Use the conversation context below to answer the
 latest user message.
+
 
 You have access to tools when they are useful.
 
 Conversation context:
+
 {context}
 
 Latest user message:
+
 {request.message}
 """
 
-    # Run Gemini + tool calling + tool execution loop
     result = llm.generate_with_tool_loop(
+
         message=prompt,
         tools=TOOLS,
+
         dispatch_tool_call=dispatch_tool_call
     )
 
     answer = result["answer"]
 
-    # Save AI response
     save_message(
         session_id,
         "assistant",
@@ -247,10 +274,62 @@ Latest user message:
     }
 
 
-@app.get("/sessions/{session_id}")
+# ============================================================
+# W3 DAY 3 - ASK / RAG SERVICE INTEGRATION
+# ============================================================
+
+@app.post(
+    "/ask",
+    response_model=AskResponse
+)
+def ask(request: AskRequest):
+
+    question = request.question.strip()
+
+    if not question:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Question cannot be empty"
+        )
+
+    try:
+
+        result = ask_service.ask(
+            question
+        )
+
+        return result
+
+    except RetrieverTimeoutError as error:
+
+        raise HTTPException(
+            status_code=504,
+            detail=str(error)
+        )
+
+    except RetrieverUnavailableError as error:
+
+        raise HTTPException(
+            status_code=503,
+            detail=str(error)
+        )
+
+    except RetrieverResponseError as error:
+
+        raise HTTPException(
+            status_code=502,
+            detail=str(error)
+        )
+
+
+@app.get(
+    "/sessions/{session_id}"
+)
 def get_session(session_id: int):
 
     if not session_exists(session_id):
+
         raise HTTPException(
             status_code=404,
             detail="Session not found"
@@ -258,8 +337,12 @@ def get_session(session_id: int):
 
     return {
         "session_id": session_id,
-        "summary": get_session_summary(session_id),
-        "messages": get_messages(session_id)
+        "summary": get_session_summary(
+            session_id
+        ),
+        "messages": get_messages(
+            session_id
+        )
     }
 
 
@@ -270,6 +353,7 @@ async def chat_stream(
 ):
 
     if not chat_request.message.strip():
+
         raise HTTPException(
             status_code=400,
             detail="Message cannot be empty"
@@ -285,19 +369,28 @@ async def chat_stream(
 
                 if await request.is_disconnected():
 
-                    print("Client disconnected.")
+                    print(
+                        "Client disconnected."
+                    )
 
                     return
 
                 if chunk:
 
-                    yield f"data: {chunk}\n\n"
+                    yield (
+                        f"data: {chunk}\n\n"
+                    )
 
         except Exception as error:
 
-            print(f"Streaming error: {error}")
+            print(
+                f"Streaming error: {error}"
+            )
 
-            yield "data: [ERROR] Streaming request failed.\n\n"
+            yield (
+                "data: [ERROR] "
+                "Streaming request failed.\n\n"
+            )
 
     return StreamingResponse(
         generate(),
@@ -308,7 +401,9 @@ async def chat_stream(
 @app.get("/timeout-test")
 async def timeout_test():
 
-    timeout = httpx.Timeout(1.0)
+    timeout = httpx.Timeout(
+        1.0
+    )
 
     try:
 
@@ -322,7 +417,9 @@ async def timeout_test():
 
             return {
                 "status": response.status_code,
-                "message": "Request completed within timeout"
+                "message": (
+                    "Request completed within timeout"
+                )
             }
 
     except httpx.TimeoutException:
