@@ -6,24 +6,52 @@ from dotenv import load_dotenv
 from google import genai
 
 
-load_dotenv("../../.env")
+# ============================================================
+# LOAD ENVIRONMENT VARIABLES
+# ============================================================
+
+ENV_PATH = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "..",
+        ".env"
+    )
+)
+
+load_dotenv(ENV_PATH)
 
 api_key = os.getenv("GEMINI_API_KEY")
 
 if not api_key:
-    raise ValueError("GEMINI_API_KEY is not set")
+    raise ValueError(
+        f"GEMINI_API_KEY is not set. "
+        f"Expected .env file at: {ENV_PATH}"
+    )
 
 
 client = genai.Client(api_key=api_key)
 
 MODEL = "gemini-3.5-flash"
 
+
+# ============================================================
+# CONSTANTS
+# ============================================================
+
 ABSTAIN_MESSAGE = (
     "The information is not available in the supplied context."
 )
 
 
-def order_chunks(question: str, chunks: list[dict]) -> list[dict]:
+# ============================================================
+# CHUNK ORDERING
+# ============================================================
+
+def order_chunks(
+    question: str,
+    chunks: list[dict]
+) -> list[dict]:
     """
     Order chunks based on relevance to the question.
 
@@ -44,6 +72,7 @@ def order_chunks(question: str, chunks: list[dict]) -> list[dict]:
     scored_chunks = []
 
     for index, chunk in enumerate(chunks):
+
         text_words = set(
             re.findall(
                 r"\b[a-zA-Z0-9]+\b",
@@ -51,7 +80,9 @@ def order_chunks(question: str, chunks: list[dict]) -> list[dict]:
             )
         )
 
-        score = len(question_words & text_words)
+        score = len(
+            question_words & text_words
+        )
 
         scored_chunks.append(
             (score, index, chunk)
@@ -83,36 +114,62 @@ def order_chunks(question: str, chunks: list[dict]) -> list[dict]:
     # If there is only one relevant chunk,
     # put it at the beginning.
     if len(relevant_chunks) == 1:
-        return relevant_chunks + irrelevant_chunks
+        return (
+            relevant_chunks
+            + irrelevant_chunks
+        )
 
     # Distribute relevant chunks between the
     # beginning and the end.
     beginning = []
     ending = []
 
-    for index, chunk in enumerate(relevant_chunks):
+    for index, chunk in enumerate(
+        relevant_chunks
+    ):
+
         if index % 2 == 0:
             beginning.append(chunk)
         else:
             ending.append(chunk)
 
     # Less relevant chunks stay in the middle.
-    return beginning + irrelevant_chunks + ending
+    return (
+        beginning
+        + irrelevant_chunks
+        + ending
+    )
 
 
-def build_context(chunks: list[dict]) -> str:
+# ============================================================
+# BUILD CONTEXT
+# ============================================================
+
+def build_context(
+    chunks: list[dict]
+) -> str:
+
     context_parts = []
 
     for chunk in chunks:
+
         context_parts.append(
             f"[source_id: {chunk['source_id']}]\n"
             f"{chunk['text']}"
         )
 
-    return "\n\n".join(context_parts)
+    return "\n\n".join(
+        context_parts
+    )
 
 
-def extract_json(text: str) -> dict:
+# ============================================================
+# JSON EXTRACTION
+# ============================================================
+
+def extract_json(
+    text: str
+) -> dict:
     """
     Extract JSON even if the model returns it inside
     a markdown code block.
@@ -121,6 +178,7 @@ def extract_json(text: str) -> dict:
     text = text.strip()
 
     if text.startswith("```"):
+
         text = re.sub(
             r"^```(?:json)?",
             "",
@@ -137,6 +195,10 @@ def extract_json(text: str) -> dict:
 
     return json.loads(text)
 
+
+# ============================================================
+# RESULT VALIDATION
+# ============================================================
 
 def validate_result(
     result: dict,
@@ -169,15 +231,22 @@ def validate_result(
     ]
 
     answered = bool(
-        result.get("answered", False)
+        result.get(
+            "answered",
+            False
+        )
     )
 
     answer = str(
-        result.get("answer", "")
+        result.get(
+            "answer",
+            ""
+        )
     ).strip()
 
     # Empty model response.
     if not answer:
+
         return {
             "answer": ABSTAIN_MESSAGE,
             "sources": [],
@@ -188,6 +257,7 @@ def validate_result(
     # is answered, at least one valid source
     # must support it.
     if answered and not valid_sources:
+
         return {
             "answer": ABSTAIN_MESSAGE,
             "sources": [],
@@ -202,6 +272,10 @@ def validate_result(
         "answered": answered
     }
 
+
+# ============================================================
+# GENERATE GROUNDED ANSWER
+# ============================================================
 
 def generate_answer(
     question: str,
@@ -219,32 +293,50 @@ def generate_answer(
     }
     """
 
-    # Empty question.
+    # --------------------------------------------------------
+    # EMPTY QUESTION
+    # --------------------------------------------------------
+
     if not question.strip():
+
         return {
             "answer": ABSTAIN_MESSAGE,
             "sources": [],
             "answered": False
         }
 
-    # No retrieved context.
+    # --------------------------------------------------------
+    # NO RETRIEVED CONTEXT
+    # --------------------------------------------------------
+
     if not chunks:
+
         return {
             "answer": ABSTAIN_MESSAGE,
             "sources": [],
             "answered": False
         }
 
-    # Order retrieved chunks before building
-    # the final context.
+    # --------------------------------------------------------
+    # ORDER RETRIEVED CHUNKS
+    # --------------------------------------------------------
+
     ordered_chunks = order_chunks(
         question,
         chunks
     )
 
+    # --------------------------------------------------------
+    # BUILD FINAL CONTEXT
+    # --------------------------------------------------------
+
     context = build_context(
         ordered_chunks
     )
+
+    # --------------------------------------------------------
+    # GROUNDED PROMPT
+    # --------------------------------------------------------
 
     prompt = f"""
 You are a grounded answer generator.
@@ -354,14 +446,26 @@ User Question:
 {question}
 """
 
+    # --------------------------------------------------------
+    # GEMINI CALL
+    # --------------------------------------------------------
+
     response = client.models.generate_content(
         model=MODEL,
         contents=prompt
     )
 
+    # --------------------------------------------------------
+    # EXTRACT JSON
+    # --------------------------------------------------------
+
     result = extract_json(
         response.text
     )
+
+    # --------------------------------------------------------
+    # VALIDATE RESULT
+    # --------------------------------------------------------
 
     return validate_result(
         result,

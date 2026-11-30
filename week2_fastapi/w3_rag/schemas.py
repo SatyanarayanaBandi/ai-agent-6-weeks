@@ -28,3 +28,9 @@ class AskResponse(BaseModel):
     answer: str
     sources: list[str]
     answered: bool
+
+    latency_ms: float
+    input_tokens_est: int
+    output_tokens_est: int
+    total_tokens_est: int
+    estimated_cost_usd: float
